@@ -11,8 +11,11 @@
 //
 // Usage:
 //   bun src/rebar_finder.ts file.pdf [--pages 1,2] [--scale 50 | --mm-per-pt 87.96]
-//       [--scale-y N | --mm-per-pt-y X | --vertical-ratio R] [--bar-layer NAME]
+//       [--scale-y N | --mm-per-pt-y X | --vertical-ratio R] [--bar-layer NAME] [--bar-width W]
 //       [--dim-layer NAME] [--roi x0,y0,x1,y1] [--dpi 300] [--out DIR] [--probe]
+//       [--length-factor R | --length-factor PAGE:R,PAGE:R]
+//   --length-factor multiplies every length (and the scale) after the scale is found, e.g.
+//   from a bar whose real length the user knows: R = real length / found length
 //
 // Outputs (in <pdf name>_results/ unless --out is given):
 //   shapes.json, shapes.csv, page<N>_shapes.png, page<N>_shapes_only.png
@@ -20,21 +23,50 @@ import { mkdir } from "node:fs/promises"
 import path from "node:path"
 import { parseArgs } from "node:util"
 import type * as mupdf from "mupdf"
+import { MAX_BLACK } from "./constant"
 import { assignBeams, checkDepths, type DepthStatus, depthVerdict, findBeamTitles, sectionDepthCheck } from "./beams"
 import { detectShapes, joinPolylines, openPdf, parseRoi, pathPolylines, shapesFromLines } from "./detect_shapes_pdf"
 import { dist, round } from "./geometry"
-import { ocrImages } from "./ocr"
+import { ocrImages, ocrPageWords } from "./ocr"
+import { detectTurn, rotatePage, textTurn, type Turn } from "./orient"
 import { getDrawings, getText, getWords } from "./pdf_drawings"
 import { renderPage, saveOverlay, shapesSvg, strokesPng } from "./render"
 import { saveShapeImages } from "./shape_images"
 import { csvRow, measure, scaleGroups } from "./shape_lengths"
-import type { Dimension, Drawing, Polyline, Pt, Roi, ScaleGroup, Shape } from "./types"
+import type { BBox, Dimension, Drawing, Polyline, Pt, Roi, ScaleGroup, Shape } from "./types"
 
 const BAR_LAYER_PATTERN = /REIN|REBAR|\bBARS?\b|STEEL|RFT|\bTIES?\b/i
 // Annotation layers named after the bars (BEAM_STEEL_TXT, BEAM_STEEL_DOT, CBM_OCS_REINF_DOT):
 // stroked text, leaders and section dots, never bar shapes; hatch layers (REINF.HATCH.) are section dot fills
 const NOT_BAR_LAYER_PATTERN = /TXT|TEXT|DOT|DIM|HATCH/i
 const DIM_LAYER_PATTERN = /DIM/i
+// A bar drawn with a dashed linetype comes as dashes up to MAX_DASH (pt) long, MAX_DASH_GAP apart;
+// at least MIN_DASHES in a row, of like length and spacing (DASH_LIKE share), are one line
+const MAX_DASH = 20
+const MAX_DASH_GAP = 4
+const MIN_DASHES = 3
+const DASH_LIKE = 0.25
+// Bars of another width (a beam drawn with a different pen): a line of that width at least
+// OTHER_BAR_MIN_LENGTH (pt) long, with a run of at least OTHER_BAR_MIN_RUN in a close pair, no
+// bar of the main width within OTHER_BAR_CLEAR, and both ends free (nothing within FREE_END)
+const OTHER_BAR_MIN_LENGTH = 30
+const OTHER_BAR_MIN_RUN = 5
+const OTHER_BAR_CLEAR = 15
+const FREE_END = 0.3
+// A plot viewport whose scale is within this share of the dimension scale is the main one
+const VIEWPORT_MATCH = 0.005
+// A shape this close (pt) outside a viewport's box still belongs to it
+const VIEWPORT_MARGIN = 2
+// Bar width pick (no bar layer): only line runs at least this long (pt) are compared
+const PAIR_MIN_RUN = 10
+// Two parallel runs this far apart (pt) are a close pair, like bar rows "4-25T + 4-16T"
+const PAIR_GAP: readonly [number, number] = [0.2, 2.5]
+// Widths with less than this share of all long black runs are left out of the comparison
+const MIN_WIDTH_SHARE = 0.05
+// The bars' width has at least this share of its long runs in close pairs ...
+const MIN_PAIRED_SHARE = 0.4
+// ... and this many times the share of any other width
+const PAIRED_MARGIN = 3
 // How far (share of the radius) a section dot's outline may stray from a circle
 const DOT_ROUNDNESS = 0.1
 // A dot's fill strokes lie within this share of its radius (plot rounding)
@@ -104,6 +136,11 @@ interface Glyph {
 type Near = [glyph: Glyph, a0: number, a1: number, c0: number, c1: number]
 type Blob = [glyphs: Glyph[], box: [number, number, number, number], mid: Pt, u: Pt]
 
+interface Viewport {
+  k: number // drawing units per pt
+  box: BBox // page coordinates
+}
+
 interface Args {
   pages?: number[]
   scale?: number
@@ -111,7 +148,9 @@ interface Args {
   scaleY?: number
   mmPerPtY?: number
   verticalRatio?: number
+  lengthFactor?: Map<number, number> // page (0 = all pages) -> factor
   barLayer?: string
+  barWidth?: number
   dimLayer?: string
   dpi: number
   probe: boolean
@@ -123,11 +162,14 @@ interface PageResult {
   scale_from: string
   mm_per_pt_vertical: number
   vertical_scale_from: string
+  length_factor: number
   bars_from: string
   beam_titles: number
   shapes_in_beams: number
   depth_check: string
   depth_status: DepthStatus
+  // Degrees the page was turned clockwise before reading it (--rotate / --auto-rotate)
+  rotated?: number
   shapes: Shape[]
 }
 
@@ -214,7 +256,197 @@ function isDot(line: Polyline): boolean {
   return mean > 0 && line.every((p) => Math.abs(dist(p, c) - mean) <= DOT_ROUNDNESS * mean)
 }
 
-function findBars(drawings: Drawing[], barLayers: string[], roi: Roi | null): [Shape[], Drawing[], string] {
+// A bar with a dashed linetype (e.g. a bottom bar shown hidden) is plotted as a row of short
+// dashes; each is too short to be a shape. Rows of like dashes evenly spaced on one line become
+// one line from the first dash's start to the last one's end
+function mergeDashes(lines: Polyline[]): Polyline[] {
+  type Dash = { line: Polyline; a: number; b: number; k: number }
+  const rows = new Map<string, { u: Pt; dashes: Dash[] }>()
+  // Lines keep their order (a merged row takes its first dash's place); undefined = merged away
+  const out: (Polyline | undefined)[] = [...lines]
+  lines.forEach((line, k) => {
+    const len = line.length === 2 ? dist(line[0]!, line[1]!) : 0
+    if (!len || len > MAX_DASH) return
+    let u: Pt = [(line[1]![0] - line[0]![0]) / len, (line[1]![1] - line[0]![1]) / len]
+    if (u[1] < -1e-9 || (Math.abs(u[1]) <= 1e-9 && u[0] < 0)) u = [-u[0], -u[1]]
+    const off = -line[0]![0] * u[1] + line[0]![1] * u[0]
+    const key = `${Math.round(Math.atan2(u[1], u[0]) * 1800 / Math.PI)},${Math.round(off * 20)}`
+    if (!rows.has(key)) rows.set(key, { u, dashes: [] })
+    const along = line.map((p) => p[0] * u[0] + p[1] * u[1])
+    rows.get(key)!.dashes.push({ line, a: Math.min(...along), b: Math.max(...along), k })
+  })
+  const like = (x: number, y: number) => Math.abs(x - y) <= DASH_LIKE * Math.max(x, y) + 0.05
+  for (const { u, dashes } of rows.values()) {
+    dashes.sort((p, q) => p.a - q.a)
+    const along = (p: Pt) => p[0] * u[0] + p[1] * u[1]
+    let i = 0
+    while (i < dashes.length) {
+      // A run: the first gap, then dashes as long as the second one, kept apart by that gap
+      let j = i
+      const next = dashes[i + 1]
+      const gap = next ? next.a - dashes[i]!.b : 0
+      if (next && gap > 0 && gap <= MAX_DASH_GAP) {
+        j = i + 1
+        while (j + 1 < dashes.length && like(dashes[j + 1]!.a - dashes[j]!.b, gap)
+          && like(dashes[j]!.b - dashes[j]!.a, next.b - next.a)) j++
+      }
+      if (j - i + 1 >= MIN_DASHES) {
+        const run = dashes.slice(i, j + 1)
+        const ends = run.flatMap((d) => d.line).sort((p, q) => along(p) - along(q))
+        const first = Math.min(...run.map((d) => d.k))
+        for (const d of run) out[d.k] = undefined
+        out[first] = [ends[0]!, ends.at(-1)!]
+        i = j + 1
+      } else {
+        i++
+      }
+    }
+  }
+  return out.filter((line): line is Polyline => line !== undefined)
+}
+
+// A black stroke (the kind taken as bars when the PDF has no bar layer)
+const isBlackStroke = (p: Drawing) => p.type.includes("s") && !!p.color
+  && Math.max(...p.color) - Math.min(...p.color) <= 0.02 && Math.max(...p.color) <= MAX_BLACK
+const widthKey = (p: Drawing) => (p.width ?? 0).toFixed(2)
+
+// Bars drawn in an elevation lie in close parallel rows ("4-25T + 4-16T" is two or three lines
+// about a point apart); text, dimension lines, concrete outlines and leaders seldom do. When the
+// black lines come in several widths, the width whose long lines mostly run in such pairs is the
+// bars' width. null: one width only, or no width clearly wins (all widths are then kept)
+function pickBarWidth(drawings: Drawing[]): string | null {
+  type Seg = { a: Pt; u: Pt; len: number; off: number; along: number; key: string }
+  const byAngle = new Map<number, Seg[]>()
+  const total = new Map<string, number>()
+  for (const p of drawings) {
+    if (!isBlackStroke(p)) continue
+    const key = widthKey(p)
+    for (const line of pathPolylines(p)) {
+      for (let i = 1; i < line.length; i++) {
+        const [a, b] = [line[i - 1]!, line[i]!]
+        const len = dist(a, b)
+        if (len < PAIR_MIN_RUN) continue
+        let u: Pt = [(b[0] - a[0]) / len, (b[1] - a[1]) / len]
+        if (u[1] < 0 || (u[1] === 0 && u[0] < 0)) u = [-u[0], -u[1]]
+        const angle = Math.round((Math.atan2(u[1], u[0]) * 180) / Math.PI) % 180
+        const off = -a[0] * u[1] + a[1] * u[0]
+        const seg = { a, u, len, off, along: a[0] * u[0] + a[1] * u[1], key }
+        if (!byAngle.has(angle)) byAngle.set(angle, [])
+        byAngle.get(angle)!.push(seg)
+        total.set(key, (total.get(key) ?? 0) + len)
+      }
+    }
+  }
+  if (total.size < 2) return null
+  const paired = new Map<string, number>()
+  for (const segs of byAngle.values()) {
+    segs.sort((s, t) => s.off - t.off)
+    segs.forEach((s, i) => {
+      for (let j = i + 1; j < segs.length && segs[j]!.off - s.off <= PAIR_GAP[1]; j++) {
+        const t = segs[j]!
+        if (t.key !== s.key || t.off - s.off < PAIR_GAP[0]) continue
+        // Overlap along the lines: at least half the shorter one
+        const [s0, s1] = [s.along, s.along + s.len]
+        const [ta, tb] = [t.along, t.along + t.len * (t.u[0] * s.u[0] + t.u[1] * s.u[1])]
+        const overlap = Math.min(s1, Math.max(ta, tb)) - Math.max(s0, Math.min(ta, tb))
+        if (overlap < 0.5 * Math.min(s.len, t.len)) continue
+        ;(s as Seg & { p?: boolean }).p = true
+        ;(t as Seg & { p?: boolean }).p = true
+      }
+    })
+    for (const s of segs) if ((s as Seg & { p?: boolean }).p) paired.set(s.key, (paired.get(s.key) ?? 0) + s.len)
+  }
+  const all = [...total.values()].reduce((a, b) => a + b, 0)
+  const shares = [...total].filter(([, len]) => len >= MIN_WIDTH_SHARE * all)
+    .map(([key, len]) => [key, (paired.get(key) ?? 0) / len] as const)
+    .sort((a, b) => b[1] - a[1])
+  if (shares.length < 2) return null
+  const [[best, top], [, next]] = shares as [[string, number], [string, number]]
+  const others = shares.slice(1).map(([k, v]) => `${k}: ${Math.round(100 * v)}%`).join(", ")
+  if (top < MIN_PAIRED_SHARE || top < PAIRED_MARGIN * next) {
+    console.log(`  bars: line widths not told apart (in close pairs: ${best}: ${Math.round(100 * top)}%, ${others}); all kept`)
+    return null
+  }
+  console.log(`  bars: line width ${best} pt (${Math.round(100 * top)}% of its long lines in close pairs; ${others})`)
+  return best
+}
+
+// Some beams of a sheet may be drawn with another pen than the bars' width (SWTestBeam1 B32 in
+// 0.72 pt, the text's width, the rest in 0.24). Lines of other widths count as bars when they
+// look like nothing else: long, running in a close pair with a line of their width, far from
+// every bar of the main width, both ends free (a table or title block line ends on another line),
+// not closed (a box), and straight ones only beside a bent one (a bar with a hook or a crank)
+function otherWidthBars(drawings: Drawing[], width: string, tol: number, roi: Roi | null): Polyline[] {
+  type Seg = { a: Pt; b: Pt; len: number }
+  const segsOf = (line: Polyline): Seg[] => line.slice(1).map((b, i) => ({ a: line[i]!, b, len: dist(line[i]!, b) }))
+  const toSeg = (p: Pt, s: Seg) => {
+    const [dx, dy] = [s.b[0] - s.a[0], s.b[1] - s.a[1]]
+    const t = Math.max(0, Math.min(1, ((p[0] - s.a[0]) * dx + (p[1] - s.a[1]) * dy) / (dx * dx + dy * dy || 1e-9)))
+    return Math.hypot(p[0] - s.a[0] - t * dx, p[1] - s.a[1] - t * dy)
+  }
+  const paired = (r: Seg, t: Seg) => {
+    if (r.len < OTHER_BAR_MIN_RUN || t.len < OTHER_BAR_MIN_RUN) return false
+    const u = [(r.b[0] - r.a[0]) / r.len, (r.b[1] - r.a[1]) / r.len]
+    const v = [(t.b[0] - t.a[0]) / t.len, (t.b[1] - t.a[1]) / t.len]
+    if (Math.abs(u[0]! * v[1]! - u[1]! * v[0]!) > 0.02) return false
+    const off = Math.abs(-(t.a[0] - r.a[0]) * u[1]! + (t.a[1] - r.a[1]) * u[0]!)
+    if (off < PAIR_GAP[0] || off > PAIR_GAP[1]) return false
+    const ta = (t.a[0] - r.a[0]) * u[0]! + (t.a[1] - r.a[1]) * u[1]!
+    const tb = (t.b[0] - r.a[0]) * u[0]! + (t.b[1] - r.a[1]) * u[1]!
+    return Math.min(r.len, Math.max(ta, tb)) - Math.max(0, Math.min(ta, tb)) > 0.5 * Math.min(r.len, t.len)
+  }
+  const bent = (segs: Seg[]) => segs.filter((s) => s.len > 0.5).some((q, k, ss) => {
+    const p = ss[k - 1]
+    return !!p && Math.abs(((p.b[0] - p.a[0]) * (q.b[1] - q.a[1]) - (p.b[1] - p.a[1]) * (q.b[0] - q.a[0])) / (p.len * q.len)) > 0.5
+  })
+  const byWidth = new Map<string, Polyline[]>()
+  const allSegs: Seg[] = []
+  for (const p of drawings) {
+    if (!isBlackStroke(p)) continue
+    const r = p.rect
+    if (roi && (r.x1 < roi.x0 || r.x0 > roi.x1 || r.y1 < roi.y0 || r.y0 > roi.y1)) continue
+    const lines = pathPolylines(p)
+    if (!byWidth.has(widthKey(p))) byWidth.set(widthKey(p), [])
+    byWidth.get(widthKey(p))!.push(...lines)
+    for (const line of lines) allSegs.push(...segsOf(line))
+  }
+  const main = (byWidth.get(width) ?? []).flatMap(segsOf)
+  const grid = new Grid<Seg>(OTHER_BAR_CLEAR)
+  for (const s of main) grid.add(s, Math.min(s.a[0], s.b[0]), Math.min(s.a[1], s.b[1]), Math.max(s.a[0], s.b[0]), Math.max(s.a[1], s.b[1]))
+  const allGrid = new Grid<Seg>(5)
+  for (const s of allSegs) allGrid.add(s, Math.min(s.a[0], s.b[0]), Math.min(s.a[1], s.b[1]), Math.max(s.a[0], s.b[0]), Math.max(s.a[1], s.b[1]))
+  const found: Polyline[] = []
+  for (const [w, lines] of byWidth) {
+    if (w === width) continue
+    const chains = joinPolylines(lines, tol)
+    const segs = chains.map(segsOf)
+    const cand: { k: number; bent: boolean }[] = []
+    chains.forEach((c, k) => {
+      if (segs[k]!.reduce((sum, s) => sum + s.len, 0) < OTHER_BAR_MIN_LENGTH) return
+      if (dist(c[0]!, c.at(-1)!) < 0.5) return // closed: a box
+      const nearMain = c.some((p) => [...grid.query(p[0] - OTHER_BAR_CLEAR, p[1] - OTHER_BAR_CLEAR, p[0] + OTHER_BAR_CLEAR, p[1] + OTHER_BAR_CLEAR)]
+        .some((s) => toSeg(p, s) <= OTHER_BAR_CLEAR))
+      if (nearMain) return
+      // Pieces of the chain itself lie on it; anything else touching an end means the end is not free
+      const free = (e: Pt) => ![...allGrid.query(e[0] - FREE_END, e[1] - FREE_END, e[0] + FREE_END, e[1] + FREE_END)]
+        .some((s) => toSeg(e, s) <= FREE_END && !segs[k]!.some((o) => toSeg(s.a, o) <= 0.05 && toSeg(s.b, o) <= 0.05))
+      if (!free(c[0]!) || !free(c.at(-1)!)) return
+      cand.push({ k, bent: bent(segs[k]!) })
+    })
+    const pairs = (x: { k: number }, y: { k: number }) => segs[x.k]!.some((r) => segs[y.k]!.some((t) => paired(r, t)))
+    for (const x of cand) {
+      const ok = x.bent
+        ? cand.some((y) => y !== x && pairs(x, y)) || pairs(x, x)
+        : cand.some((y) => y !== x && y.bent && pairs(x, y))
+      if (ok) found.push(chains[x.k]!)
+    }
+  }
+  return found
+}
+
+function findBars(
+  drawings: Drawing[], barLayers: string[], roi: Roi | null, barWidth?: number,
+): [Shape[], Drawing[], string] {
   if (barLayers.length) {
     const paths = drawings.filter((p) => barLayers.includes(p.layer) && p.type.includes("s"))
     let lines: Polyline[] = []
@@ -234,7 +466,7 @@ function findBars(drawings: Drawing[], barLayers: string[], roi: Roi | null): [S
     })
     const inDot = (line: Polyline) => (line.length === 2 || zigzags(line))
       && dots.some(([c, r]) => line.every((p) => dist(p, c) <= DOT_FILL_REACH * r))
-    lines = lines.filter((line) => !isDot(line) && !inDot(line))
+    lines = mergeDashes(lines.filter((line) => !isDot(line) && !inDot(line)))
     // CAD exports often draw each piece of a bar (straight, bend arc, leg) as its own
     // path with ends slightly apart; join ends closer than a share of the line width
     const widths = paths.map((p) => p.width ?? 0).sort((a, b) => a - b)
@@ -244,7 +476,31 @@ function findBars(drawings: Drawing[], barLayers: string[], roi: Roi | null): [S
     const shapes = shapesFromLines(joinPolylines(lines, tol).map((line) => [line, "layer"] as const))
     return [shapes, paths, `layer ${barLayers.join(", ")}`]
   }
-  return [detectShapes(drawings, roi), [], "black/gray lines"]
+  // Some print-to-PDF exports draw lettering as thousands of tiny filled outlines.
+  // In that case only unfilled strokes are candidates for bars.
+  const filledStrokes = drawings.filter((p) => p.type.includes("f") && p.type.includes("s"))
+  const tinyFilled = filledStrokes.filter((p) => Math.max(p.rect.x1 - p.rect.x0, p.rect.y1 - p.rect.y0) < 6)
+  const outlinedText = tinyFilled.length >= 500 && tinyFilled.length >= filledStrokes.length * 0.9
+  if (outlinedText) console.log(`  bars: ignoring ${filledStrokes.length} filled outlines (mostly small text)`)
+  let candidates = outlinedText ? drawings.filter((p) => !(p.type.includes("f") && p.type.includes("s"))) : drawings
+  const unfiltered = candidates
+  // Only the black lines of the bars' width (text, dimensions, outlines are often other widths)
+  const width = barWidth !== undefined ? barWidth.toFixed(2) : pickBarWidth(candidates)
+  let mode = "black/gray lines"
+  let tol: number | null = null
+  if (width !== null) {
+    candidates = candidates.filter((p) => !isBlackStroke(p) || widthKey(p) === width)
+    mode += ` of width ${width}`
+    // Bends are often separate little arcs whose ends miss the legs by a plot step (0.12 pt):
+    // join them as layer bars are joined
+    tol = Math.min(0.5, Math.max(MIN_JOIN_TOL, JOIN_SHARE_OF_WIDTH * Number(width)))
+  }
+  const others = width !== null ? otherWidthBars(unfiltered, width, tol!, roi) : []
+  if (others.length) {
+    console.log(`  bars: ${others.length} more lines of other widths drawn like bars (a beam drawn with another pen)`)
+    mode += ` (+${others.length} of other widths)`
+  }
+  return [detectShapes(candidates, roi, tol, others), [], mode]
 }
 
 // ---------------------------------------------------------------- dimensions
@@ -676,27 +932,73 @@ function scaleFromLabel(page: mupdf.Page): [number | null, number | null] {
 // AutoCAD writes its plot scale into the page as a viewport measure dictionary:
 // /VP [<< /BBox [..] /Measure << /X [<< /C k >>] >> >>], k = drawing units per pt. Units are taken
 // as mm (as everywhere here). Viewports below 1 unit per pt are the paper sheet itself (0.35 mm
-// per pt); of the rest, the one holding the most bar points wins (smallest on a tie)
-function scaleFromViewport(page: mupdf.Page, shapes: Shape[]): [number, number] | null {
+// per pt). Each viewport has a /BBox and a /Measure whose X C is drawing units per pt. A PDF of several layouts may carry every layout's viewports on every
+// page; each layout's run then starts with its paper-space viewport (C <= 1). Grouped by layout,
+// paper ones left out, boxes in page coordinates. [] when the PDF has none
+function plotViewports(page: mupdf.Page): Viewport[][] {
   const pdfPage = page as mupdf.PDFPage
-  if (typeof pdfPage.getObject !== "function") return null
-  const vps = pdfPage.getObject().get("VP").resolve()
-  if (!vps.isArray()) return null
+  if (typeof pdfPage.getObject !== "function") return []
+  const raw = pdfPage.getObject().get("VP")
+  if (raw.isNull()) return []
+  const vps = raw.resolve()
+  if (!vps.isArray()) return []
   const m = pdfPage.getTransform()
   const map = (x: number, y: number): Pt => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
-  const found: { k: number, inside: number, area: number }[] = []
+  const groups: Viewport[][] = [[]]
   for (let i = 0; i < vps.length; i++) {
-    const vp = vps.get(i).resolve()
-    const c = vp.get("Measure").resolve().get("X").resolve().get(0).resolve().get("C")
-    const box = vp.get("BBox").resolve()
-    if (!c.isNumber() || !box.isArray() || box.length !== 4 || c.asNumber() <= 1) continue
-    const [a, b] = [map(box.get(0).asNumber(), box.get(1).asNumber()), map(box.get(2).asNumber(), box.get(3).asNumber())]
-    const [x0, x1, y0, y1] = [Math.min(a[0], b[0]) - 2, Math.max(a[0], b[0]) + 2, Math.min(a[1], b[1]) - 2, Math.max(a[1], b[1]) + 2]
-    const inside = shapes.flatMap((s) => s.points).filter(([x, y]) => x >= x0 && x <= x1 && y >= y0 && y <= y1).length
-    found.push({ k: c.asNumber(), inside, area: (x1 - x0) * (y1 - y0) })
+    let k: number
+    let corners: number[]
+    try {
+      const vp = vps.get(i).resolve()
+      const c = vp.get("Measure").resolve().get("X").resolve().get(0).resolve().get("C")
+      const box = vp.get("BBox").resolve()
+      if (!c.isNumber() || !box.isArray() || box.length !== 4) continue
+      k = c.asNumber()
+      corners = [0, 1, 2, 3].map((n) => box.get(n).asNumber())
+    } catch {
+      continue // no /Measure: not a scaled viewport
+    }
+    if (k <= 1) {
+      if (groups.at(-1)!.length) groups.push([]) // paper space: a new layout starts
+      continue
+    }
+    const [a, b] = [map(corners[0]!, corners[1]!), map(corners[2]!, corners[3]!)]
+    groups.at(-1)!.push({ k, box: [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])] })
   }
+  return groups.filter((g) => g.length)
+}
+
+const inBox = (box: BBox, points: Pt[], margin = VIEWPORT_MARGIN) => points.every(([x, y]) =>
+  x >= box[0] - margin && x <= box[2] + margin && y >= box[1] - margin && y <= box[3] + margin)
+const boxArea = (b: BBox) => (b[2] - b[0]) * (b[3] - b[1])
+
+// Scale from the plot viewports alone (no dimensions agree): the one holding the most bar points
+// wins (smallest on a tie)
+function scaleFromViewport(page: mupdf.Page, shapes: Shape[]): [number, number] | null {
+  const all = plotViewports(page).flat()
+  const found = all.map((v) => ({
+    k: v.k,
+    inside: shapes.flatMap((s) => s.points).filter((p) => inBox(v.box, [p])).length,
+    area: boxArea(v.box),
+  }))
   found.sort((p, q) => q.inside - p.inside || p.area - q.area)
   return found.length ? [found[0]!.k, found.length] : null
+}
+
+// Each shape's own drawing scale when the page has viewports at other scales (a section plotted
+// 1:75 beside 1:40 ones): this page's layout is the one with a viewport at the dimension scale;
+// a shape inside a smaller viewport of it, at another scale, is drawn at that one. The function
+// gives null for shapes at the main scale. null: no viewports, or none at the dimension scale
+function viewportScales(page: mupdf.Page, mainScale: number): ((s: Shape) => number | null) | null {
+  const [x0, y0, x1, y1] = page.getBounds()
+  const pageBox: BBox = [x0, y0, x1, y1]
+  const layout = plotViewports(page).find((g) => g.some((v) => Math.abs(v.k / mainScale - 1) <= VIEWPORT_MATCH)
+    && g.every((v) => inBox(pageBox, [[v.box[0], v.box[1]], [v.box[2], v.box[3]]])))
+  if (!layout) return null
+  return (s) => {
+    const own = layout.filter((v) => inBox(v.box, s.points)).sort((a, b) => boxArea(a.box) - boxArea(b.box))[0]
+    return own && Math.abs(own.k / mainScale - 1) > VIEWPORT_MATCH ? own.k : null
+  }
 }
 
 // ---------------------------------------------------------------- output
@@ -742,7 +1044,7 @@ async function processPage(page: mupdf.Page, pageNo: number, args: Args, roi: Ro
     ? layerNames.filter((n) => n.toLowerCase() === args.dimLayer!.toLowerCase())
     : layerNames.filter((n) => n && DIM_LAYER_PATTERN.test(n))
 
-  const [shapes, barPaths, barMode] = findBars(drawings, barLayers, roi)
+  const [shapes, barPaths, barMode] = findBars(drawings, barLayers, roi, args.barWidth)
 
   let dims: Dimension[] = []
   let groups: ScaleGroup[] = []
@@ -820,11 +1122,16 @@ async function processPage(page: mupdf.Page, pageNo: number, args: Args, roi: Ro
       ? `same as horizontal (checked by ${vertical.length} vertical dimensions)`
       : "ASSUMED same as horizontal: no vertical dimensions to check it"
   }
-  measure(shapes, groups.length ? dims : [], mainScale, scaleY)
+  let measuredDims = groups.length ? dims : []
+  measure(shapes, measuredDims, mainScale, scaleY, 1, viewportScales(page, mainScale))
   shapes.forEach((s, i) => (s.tag = `#${i + 1}`))
 
   // Which beam each shape belongs to, from the beam titles ("B47 (300x600)")
-  const titles = findBeamTitles(page)
+  let titles = findBeamTitles(page)
+  if (!titles.length) {
+    console.log("  beams: no readable PDF titles, trying OCR")
+    titles = findBeamTitles(page, await ocrPageWords(page))
+  }
   const assignment = assignBeams(shapes, titles)
   shapes.forEach((s, i) => {
     const [t, also] = assignment.beams[i]!
@@ -857,7 +1164,7 @@ async function processPage(page: mupdf.Page, pageNo: number, args: Args, roi: Ro
   // and elevations drawn N times deeper than their horizontal scale are measured at 1/N vertically
   let [depthText, depthStatus] = [verdict.text, verdict.status as DepthStatus]
   if (verdict.status === "unchecked" && scaleYNote.startsWith("ASSUMED")) {
-    const check = sectionDepthCheck(shapes, (s) => s.mm_per_pt === round(mainScale!, 3), lines, dims, mainScale)
+    const check = sectionDepthCheck(shapes, (s) => !s.detail && s.mm_per_pt === round(mainScale!, 3), lines, dims, mainScale)
     console.log(`  scale check (sections): ${check.text}`)
     if (check.factor === 1) {
       scaleYNote = "same as horizontal (checked by section depths)"
@@ -878,7 +1185,8 @@ async function processPage(page: mupdf.Page, pageNo: number, args: Args, roi: Ro
       const drawing = groups.find((g) => Math.abs((g.scale * check.factor!) / dimsScale - 1) <= 0.01 && both(g))
       if (drawing) {
         mainScale = scaleY = drawing.scale
-        measure(shapes, dims.filter((d) => d.group_scale !== dimsScale), mainScale)
+        measuredDims = dims.filter((d) => d.group_scale !== dimsScale)
+        measure(shapes, measuredDims, mainScale, mainScale, 1, viewportScales(page, mainScale))
         scaleNote = `from ${drawing.count} section dimensions (elevation dimensions read ${check.factor}x the drawing)`
         scaleYNote = "same as horizontal (as drawn; checked by section depths)"
         ;[depthText, depthStatus] = [`${check.text}: their dimensions read ${check.factor}x what is drawn, `
@@ -897,13 +1205,51 @@ async function processPage(page: mupdf.Page, pageNo: number, args: Args, roi: Ro
       + " vertically, give it with --vertical-ratio R, --scale-y N or --mm-per-pt-y X.")
   }
 
+  // A correction from a bar length the user checked: every length times the factor
+  const factor = args.lengthFactor?.get(pageNo) ?? args.lengthFactor?.get(0) ?? 1
+  if (factor !== 1) {
+    measure(shapes, measuredDims, mainScale, scaleY, factor, viewportScales(page, mainScale))
+    console.log(`  scale corrected: ${mainScale.toFixed(3)} x ${factor.toFixed(4)} = ${(mainScale * factor).toFixed(3)} mm per pt`
+      + " (--length-factor, from a checked bar length)")
+    mainScale *= factor
+    scaleY *= factor
+    scaleNote = `corrected x${factor.toFixed(4)} from a checked bar length (found ${scaleNote})`
+  }
+
   console.log(`  page ${pageNo}: ${shapes.length} shapes (${barMode}), scale ${mainScale.toFixed(3)} mm/pt ${scaleNote}`)
   return {
     page: pageNo, mm_per_pt: round(mainScale, 4), scale_from: scaleNote!,
     mm_per_pt_vertical: round(scaleY, 4), vertical_scale_from: scaleYNote,
+    length_factor: factor,
     bars_from: barMode, beam_titles: titles.length, shapes_in_beams: inBeams,
     depth_check: depthText, depth_status: depthStatus, shapes,
   }
+}
+
+// "1.02" -> all pages; "2:1.02,3:0.5" -> per page (key 0 = all pages)
+function parseFactors(v?: string): Map<number, number> | undefined {
+  if (!v) return undefined
+  const map = new Map<number, number>()
+  for (const part of v.split(",")) {
+    const [a, b] = part.includes(":") ? part.split(":") : ["0", part]
+    const f = Number(b)
+    if (!(f > 0) || !Number.isInteger(Number(a))) throw new Error(`bad --length-factor "${v}"`)
+    map.set(Number(a), f)
+  }
+  return map
+}
+
+// "--rotate 90" (every page) or "1:90,3:180" (per page): page -> degrees clockwise (page 0 = all)
+function parseTurns(v?: string): Map<number, Turn> | undefined {
+  if (!v) return undefined
+  const map = new Map<number, Turn>()
+  for (const part of v.split(",")) {
+    const [a, b] = part.includes(":") ? part.split(":") : ["0", part]
+    const t = Number(b)
+    if (![0, 90, 180, 270].includes(t) || !Number.isInteger(Number(a))) throw new Error(`bad --rotate "${v}"`)
+    map.set(Number(a), t as Turn)
+  }
+  return map
 }
 
 async function main() {
@@ -916,12 +1262,19 @@ async function main() {
       "scale-y": { type: "string" },
       "mm-per-pt-y": { type: "string" },
       "vertical-ratio": { type: "string" },
+      "length-factor": { type: "string" }, // "1.02" or "2:1.02,3:0.5"
       "bar-layer": { type: "string" },
+      // Line width (pt) of the bars when the PDF has no bar layer, e.g. 0.24; picked by itself if not given
+      "bar-width": { type: "string" },
       "dim-layer": { type: "string" },
       roi: { type: "string" },
       dpi: { type: "string", default: "300" },
       out: { type: "string" },
       probe: { type: "boolean", default: false },
+      // Ask an LLM (OpenRouter) whether each page is sideways / upside down and turn it upright first
+      "auto-rotate": { type: "boolean", default: true },
+      // Or turn pages clockwise yourself: "90" for every page, or "1:90,3:180" per page
+      rotate: { type: "string" },
     },
   })
   const pdf = positionals[0]
@@ -937,12 +1290,15 @@ async function main() {
     scaleY: num(values["scale-y"]),
     mmPerPtY: num(values["mm-per-pt-y"]),
     verticalRatio: num(values["vertical-ratio"]),
+    lengthFactor: parseFactors(values["length-factor"]),
     barLayer: values["bar-layer"],
+    barWidth: num(values["bar-width"]),
     dimLayer: values["dim-layer"],
     dpi: Number(values.dpi),
     probe: values.probe!,
   }
 
+  const turns = parseTurns(values.rotate)
   const doc = await openPdf(pdf)
   const outDir = values.out ?? path.basename(pdf, path.extname(pdf)) + "_results"
   await mkdir(outDir, { recursive: true })
@@ -953,9 +1309,58 @@ async function main() {
   const pages = args.pages ?? Array.from({ length: doc.countPages() }, (_, i) => i + 1)
   for (const pageNo of pages) {
     console.log(`Page ${pageNo}:`)
-    const page = doc.loadPage(pageNo - 1)
+    let page = doc.loadPage(pageNo - 1)
+    const forced = turns?.get(pageNo) ?? turns?.get(0)
+    let turn: Turn = forced ?? 0
+    let sure = forced !== undefined || !values["auto-rotate"]
+    let byText: Turn | null = null
+    if (!sure) {
+      // Real text tells the turn on its own; the vision model only for sheets without it
+      byText = textTurn(doc, pageNo)
+      if (byText !== null) {
+        turn = byText
+        sure = true
+        console.log(`  orientation: text reads left to right at ${turn} degrees`)
+      } else {
+        try {
+          turn = await detectTurn(page)
+          sure = true
+        } catch (e) {
+          console.log(`  warning: ${e instanceof Error ? e.message : e}; trying OCR`)
+        }
+      }
+    }
+    if (turn) page = rotatePage(doc, pageNo, turn)
+    // Check a vision model's answer against readable beam titles when the PDF has no text.
+    if (forced === undefined && values["auto-rotate"] && byText === null && !findBeamTitles(page).length) {
+      const count = findBeamTitles(page, await ocrPageWords(page)).length
+      if (count) sure = true
+      if (!count) {
+        let best = 0
+        let bestTurn = turn
+        let current = turn
+        for (const candidate of [0, 90, 180, 270] as Turn[]) {
+          if (candidate === turn) continue
+          page = rotatePage(doc, pageNo, ((candidate - current + 360) % 360) as Turn)
+          current = candidate
+          const found = findBeamTitles(page, await ocrPageWords(page)).length
+          if (found > best) { best = found; bestTurn = candidate }
+        }
+        // Too few titles to trust OCR: go back to the vision model's turn
+        const target = best >= 2 ? bestTurn : turn
+        page = rotatePage(doc, pageNo, ((target - current + 360) % 360) as Turn)
+        if (best >= 2) {
+          turn = bestTurn
+          sure = true
+          console.log(`  orientation: OCR found ${best} beam titles at ${turn} degrees`)
+        }
+      }
+    }
+    if (!sure) console.log(`  WARNING: page ${pageNo} orientation could not be checked, read as it is`)
+    if (turn) console.log(`  rotated ${turn} degrees clockwise`)
     const result = await processPage(page, pageNo, args, roi)
     if (result) {
+      result.rotated = turn
       await draw(page, result.shapes, args.dpi, roi, outDir, pageNo)
       const files = await saveShapeImages(result.shapes, outDir, pageNo)
       result.shapes.forEach((s, i) => images.set(s, files[i]!))

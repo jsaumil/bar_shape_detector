@@ -5,7 +5,7 @@
 import { parseArgs } from "node:util"
 import * as mupdf from "mupdf"
 import {
-  COLORS, GRAY_BAR_RANGE, MAX_BLACK, MIN_SEGMENT, MIN_SHAPE_LENGTH,
+  COLORS, GLYPH_GAP, GRAY_BAR_RANGE, MAX_BLACK, MAX_GLYPH_SHAPE, MIN_SEGMENT, MIN_SHAPE_LENGTH,
   MIN_TEXT_STROKES, SNAP, STRAIGHT_ANGLE, TEXT_GAP,
 } from "./constant"
 import { dist, intersect, polylineLength as length, pymod, round, roundPt, unitVector } from "./geometry"
@@ -376,7 +376,15 @@ export function simplify(points: Pt[]): SimplifyResult {
   const pairs: [StraightRun, StraightRun][] = []
   for (let i = 0; i < runs.length - 1; i++) pairs.push([runs[i]!, runs[i + 1]!])
   if (closed && runs.length > 2) pairs.push([runs.at(-1)!, runs[0]!])
-  const corners = pairs.map(([a, b]) => intersect(a.start!, a.end!, b.start!, b.end!))
+  const corners = pairs.map(([a, b]) => {
+    const u = unitVector(a.start!, a.end!)
+    const v = unitVector(b.start!, b.end!)
+    // Parallel or reversing runs have no stable intersection.
+    if (Math.abs(u[0] * v[1] - u[1] * v[0]) < Math.sin(10 * Math.PI / 180)) {
+      return [(a.end![0] + b.start![0]) / 2, (a.end![1] + b.start![1]) / 2] as Pt
+    }
+    return intersect(a.start!, a.end!, b.start!, b.end!)
+  })
 
   const straightEnds = runs.map((r): [Pt, Pt] => [r.start!, r.end!])
   if (closed && runs.length > 2) {
@@ -506,6 +514,42 @@ export function classify(points: Pt[], closed: boolean): [ShapeType, string] {
   return ["other", `other (${n} segments)`]
 }
 
+const boxOf = (points: Pt[]): BBox => {
+  const xs = points.map((p) => p[0])
+  const ys = points.map((p) => p[1])
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+}
+const sizeOf = (b: BBox) => Math.max(b[2] - b[0], b[3] - b[1])
+
+// A character: at least two other character-sized pieces of about its height in the same row
+// (or column, for text running up the page), each within a character's gap of the word so far,
+// outside its own box
+function isGlyph(box: BBox, pieces: BBox[]): boolean {
+  for (const vertical of [false, true]) {
+    // a = along the row, c = across it (text height)
+    let [a0, c0, a1, c1] = vertical ? [box[1], box[0], box[3], box[2]] : box
+    const h = c1 - c0
+    if (h < MIN_SEGMENT || a1 - a0 > 1.5 * h) continue
+    const row = pieces.map((b) => (vertical ? [b[1], b[0], b[3], b[2]] : b) as BBox).filter(([b0, d0, b1, d1]) =>
+      !(b0 >= a0 - 0.01 && b1 <= a1 + 0.01 && d0 >= c0 - 0.01 && d1 <= c1 + 0.01) // inside: a dot, its own part
+      && d0 >= c0 - 0.2 * h && d1 <= c1 + 0.2 * h // in the row, not taller than the text
+      && b1 - b0 <= 1.5 * h) // a character, not a line
+    const used = new Set<BBox>()
+    let grew = true
+    while (grew) {
+      grew = false
+      for (const b of row) {
+        if (used.has(b) || Math.max(b[0] - a1, a0 - b[2]) > GLYPH_GAP * h) continue
+        used.add(b)
+        if (used.size >= 2) return true
+        ;[a0, a1] = [Math.min(a0, b[0]), Math.max(a1, b[2])]
+        grew = true
+      }
+    }
+  }
+  return false
+}
+
 function isUnderline(points: Pt[], strokes: BBox[]): boolean {
   const [[ax, y1], [bx, y2]] = points as [Pt, Pt]
   if (Math.abs(y1 - y2) > 0.05) return false
@@ -523,9 +567,13 @@ function isAxisAligned(points: Pt[], closed: boolean): boolean {
   return true
 }
 
-export function detectShapes(drawings: Drawing[], roi: Roi | null = null): Shape[] {
+// tol: join black line ends this close (pt), as for layer bars; null = only ends that meet.
+// extra: more black lines taken as bars (found elsewhere)
+export function detectShapes(
+  drawings: Drawing[], roi: Roi | null = null, tol: number | null = null, extra: Polyline[] = [],
+): Shape[] {
   const lines: SourcedPolyline[] = [
-    ...joinPolylines(blackPolylines(drawings, roi)).map((l) => [l, "black"] as const),
+    ...joinPolylines([...blackPolylines(drawings, roi), ...extra], tol).map((l) => [l, "black"] as const),
     ...joinPolylines(blackPolylines(drawings, roi, GRAY_BAR_RANGE)).map((l) => [l, "gray"] as const),
   ]
   return shapesFromLines(lines)
@@ -566,6 +614,11 @@ export function shapesFromLines(lines: readonly SourcedPolyline[]): Shape[] {
     })
   }
   shapes = shapes.filter((s) => !(s.type === "straight" && isUnderline(s.points, strokes)))
+  // Characters of stroked text long enough to pass as shapes ("4" read as a U)
+  const small = shapes.filter((s) => s.color === "black" && s.type !== "straight" && sizeOf(boxOf(s.points)) <= MAX_GLYPH_SHAPE)
+  const pieces = [...strokes, ...small.map((s) => boxOf(s.points))]
+  const glyphs = new Set(small.filter((s) => isGlyph(boxOf(s.points), pieces)))
+  shapes = shapes.filter((s) => !glyphs.has(s))
   const sortKey = (s: Shape) => [
     Math.round(Math.min(...s.points.map((p) => p[1])) / 20),
     Math.min(...s.points.map((p) => p[0])),

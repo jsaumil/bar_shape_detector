@@ -1,7 +1,7 @@
 import { BadRequestException, Body, Controller, Get, Logger, Param, Post, Res, UploadedFile, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
-import { type AnalyzeOptions, RebarService } from './rebar.service';
+import { type AnalyzeOptions, type LengthCheck, RebarService } from './rebar.service';
 
 @Controller('api')
 export class RebarController {
@@ -22,6 +22,12 @@ export class RebarController {
       throw new BadRequestException('Not a PDF');
     }
     return this.rebar.analyze(file.buffer, body, file.originalname);
+  }
+
+  // JSON { page, tag, lengthMm }: the user's real length of one bar, to confirm or correct the scale
+  @Post('jobs/:id/check-length')
+  checkLength(@Param('id') id: string, @Body() body: LengthCheck) {
+    return this.rebar.checkLength(id, body);
   }
 
   @Get('jobs/:id/shapes/:file')
