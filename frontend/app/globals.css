@@ -89,3 +89,11 @@ button.link {
 .close {
   background: transparent; color: var(--fg); font-size: 24px; line-height: 1; padding: 0 6px;
 }
+
+/* Scale check: the user confirms or corrects one bar's length */
+.check-row { display: flex; gap: 16px; align-items: flex-start; }
+.check-row img { width: 220px; height: 90px; object-fit: contain; background: #fff; border-radius: 6px; flex: none; }
+.check-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.check-form input { width: 120px; }
+.check .meta { color: var(--muted); font-size: 13px; margin-top: 2px; }
+.ok { color: #1a7f37; margin: 8px 0 0; }

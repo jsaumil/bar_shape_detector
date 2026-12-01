@@ -257,8 +257,16 @@ function measureXY(s: Shape, sx: number, sy: number) {
 }
 
 // Lengths of the shapes. Shapes in a detail drawn at another scale (a 1:25 section) use
-// that scale both ways; the rest use mainScale horizontally and scaleY vertically
-export function measure(shapes: Shape[], dims: Dimension[], mainScale: number, scaleY = mainScale) {
+// that scale both ways; the rest use mainScale horizontally and scaleY vertically.
+// factor multiplies every scale (a correction from a bar length the user checked).
+// viewportScale, when the PDF tells its plot viewports: the scale a shape is drawn at in the CAD
+// file, or null for the main viewport. Lengths are then as drawn (the CAD program's length), and
+// detail zones are not used: a section drawn N times larger beside the elevations, with
+// dimensions scaled to read true size, is still drawn at the viewport's scale
+export function measure(
+  shapes: Shape[], dims: Dimension[], mainScale: number, scaleY = mainScale, factor = 1,
+  viewportScale?: ((s: Shape) => number | null) | null,
+) {
   const zones = detailZones(dims, mainScale)
   const mainDims = dims.filter((d) => d.group_scale === mainScale)
   for (const s of shapes) {
@@ -266,15 +274,20 @@ export function measure(shapes: Shape[], dims: Dimension[], mainScale: number, s
     const ys = s.points.map((p) => p[1])
     const zone = zones.find(({ box }) => box[0] <= Math.min(...xs) && Math.max(...xs) <= box[2]
       && box[1] <= Math.min(...ys) && Math.max(...ys) <= box[3])
+    s.detail = !!zone
+    const ownViewport = viewportScale ? viewportScale(s) : null
     let scale: number
-    if (zone) {
-      scale = zone.scale
+    if (ownViewport !== null) {
+      scale = ownViewport * factor
+      s.scale_from = `plot viewport 1:${(ownViewport / (25.4 / 72)).toFixed(1)} (as drawn)`
+    } else if (zone && !viewportScale) {
+      scale = zone.scale * factor
       s.scale_from = `detail with dimensions ${zone.values.join(", ")}`
     } else if (scaleY !== mainScale) {
-      measureXY(s, mainScale, scaleY)
+      measureXY(s, mainScale * factor, scaleY * factor)
       continue
     } else {
-      scale = mainScale
+      scale = mainScale * factor
       const midOf = (d: Dimension): Pt => [(d.p1[0] + d.p2[0]) / 2, (d.p1[1] + d.p2[1]) / 2]
       let nearest: Dimension | null = null
       let best = Infinity

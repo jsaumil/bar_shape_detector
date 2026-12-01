@@ -26,6 +26,17 @@ interface PageInfo {
   scale_from: string;
   depth_check?: string;
   depth_status?: "confirmed" | "exaggerated" | "mismatch" | "unchecked" | "corrected";
+  length_factor?: number;
+}
+
+// The bar the user is asked about to check a page's scale
+interface Check {
+  page: number;
+  tag: string;
+  value: string;
+  busy: boolean;
+  message: string;
+  changed: boolean;
 }
 
 // One image shown in the pop-up card
@@ -40,6 +51,17 @@ interface Result {
   xlsxUrl: string;
   pages: PageInfo[];
   shapes: Shape[];
+}
+
+// The bar the user checks for the whole PDF: in the first beam in order (B1, B2, ...;
+// shapes come sorted by page and beam) its longest U bar, else its longest bar.
+// No beam titles at all: the longest bar
+function suggestedShape(shapes: Shape[]): Shape | undefined {
+  const longest = (list: Shape[]) => list.reduce<Shape | undefined>((a, b) => (!a || b.length_mm > a.length_mm ? b : a), undefined);
+  const first = shapes.find((s) => s.beam);
+  if (!first) return longest(shapes);
+  const inFirst = shapes.filter((s) => s.page === first.page && s.beam === first.beam);
+  return longest(inFirst.filter((s) => s.type === "U")) ?? longest(inFirst);
 }
 
 // "B47 (300x600) + B48" for a bar of B47 that runs on into B48
@@ -57,6 +79,38 @@ export default function Home() {
   const [beam, setBeam] = useState("all");
   const [search, setSearch] = useState("");
   const [view, setView] = useState<{ items: ViewItem[]; i: number } | null>(null);
+  const [check, setCheck] = useState<Check | null>(null);
+
+  const startCheck = (r: Result) => {
+    const s = suggestedShape(r.shapes);
+    setCheck(s ? { page: s.page, tag: s.tag, value: String(s.length_mm), busy: false, message: "", changed: false } : null);
+  };
+  const updateCheck = (c: Partial<Check>) => setCheck((old) => (old ? { ...old, ...c } : old));
+
+  // Send the user's real length of the first beam's bar: the backend keeps the scale if it is
+  // close, else corrects the scale of the whole PDF and extracts it again
+  async function sendCheck(c: Check) {
+    if (!result) return;
+    updateCheck({ busy: true, message: "" });
+    try {
+      const res = await fetch(`${API}/api/jobs/${result.jobId}/check-length`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ page: c.page, tag: c.tag, lengthMm: Number(c.value) }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message ?? res.statusText);
+      if (data.changed) {
+        setResult(data.result);
+        const s = (data.result as Result).shapes.find((x) => x.page === c.page && x.tag === c.tag);
+        updateCheck({ busy: false, message: data.message, changed: true, value: String(s?.length_mm ?? c.value) });
+      } else {
+        updateCheck({ busy: false, message: data.message, changed: false });
+      }
+    } catch (err) {
+      updateCheck({ busy: false, message: err instanceof Error ? err.message : String(err), changed: false });
+    }
+  }
 
   async function analyze(e: React.FormEvent) {
     e.preventDefault();
@@ -64,6 +118,7 @@ export default function Home() {
     setLoading(true);
     setError("");
     setResult(null);
+    setCheck(null);
     setType("all");
     setBeam("all");
     const form = new FormData();
@@ -73,6 +128,7 @@ export default function Home() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.message ?? res.statusText);
       setResult(data);
+      startCheck(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -172,6 +228,55 @@ export default function Home() {
               {p.depth_check && <>Beam depth check: {p.depth_check}.</>}
             </p>
           ))}
+
+          {(() => {
+            const c = check;
+            const s = c && result.shapes.find((x) => x.page === c.page && x.tag === c.tag);
+            if (!c || !s) return null;
+            return (
+              <section className="panel check">
+                <div className="check-row">
+                  {s.imageUrl && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={`${API}${s.imageUrl}`} alt={`${s.tag} ${s.shape}`} />
+                  )}
+                  <div>
+                    <b>Check the scale:</b> is <b>{beamText(s)}</b> bar {s.tag} ({s.shape}) really{" "}
+                    <b>{s.length_mm} mm</b> long?
+                    <div className="meta">
+                      Legs: {s.segments_mm.join(" + ")} mm{result.pages.length > 1 ? `, page ${s.page}` : ""}. If this bar
+                      is right, the whole PDF is right; if not, every length in the PDF is corrected by the same ratio.
+                    </div>
+                    <form
+                      className="check-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        sendCheck(c);
+                      }}
+                    >
+                      <button type="button" disabled={c.busy} onClick={() => updateCheck({ message: "Thanks: scale kept for the whole PDF.", changed: false })}>
+                        Yes, correct
+                      </button>
+                      <span>No, it is</span>
+                      <input
+                        className="small"
+                        type="number"
+                        min="1"
+                        step="any"
+                        value={c.value}
+                        onChange={(e) => updateCheck({ value: e.target.value })}
+                      />
+                      <span>mm</span>
+                      <button type="submit" disabled={c.busy || !(Number(c.value) > 0) || Number(c.value) === s.length_mm}>
+                        {c.busy ? "Re-extracting…" : "Correct the scale"}
+                      </button>
+                    </form>
+                    {c.message && <p className={c.changed ? "ok" : "note"}>{c.message}</p>}
+                  </div>
+                </div>
+              </section>
+            );
+          })()}
 
           <div className="toolbar">
             <select value={beam} onChange={(e) => setBeam(e.target.value)}>

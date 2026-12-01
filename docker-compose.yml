@@ -4,6 +4,10 @@ services:
   backend:
     build: ./backend
     restart: unless-stopped
+    # OPENROUTER_API_KEY, OPENROUTER_MODEL, AUTO_ROTATE (the page orientation check)
+    env_file:
+      - path: ./backend/.env
+        required: false
     environment:
       PORT: 8001
       PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8000}

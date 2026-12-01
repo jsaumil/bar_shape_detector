@@ -50,8 +50,8 @@ const PARTNER_REACH = 3
 const cx = (r: Roi) => (r.x0 + r.x1) / 2
 const cy = (r: Roi) => (r.y0 + r.y1) / 2
 
-export function findBeamTitles(page: mupdf.Page): BeamTitle[] {
-  const words = getWords(page).map((w) => ({ text: w.text.replace(/[_]/g, "").trim(), r: w.rect }))
+export function findBeamTitles(page: mupdf.Page, source = getWords(page)): BeamTitle[] {
+  const words = source.map((w) => ({ text: w.text.replace(/[_]/g, "").trim(), r: w.rect }))
   // A size written with spaces comes as three words ("230" "x" "575"): join them into one
   for (let i = 0; i + 2 < words.length; i++) {
     const [a, x, b] = [words[i]!, words[i + 1]!, words[i + 2]!]
